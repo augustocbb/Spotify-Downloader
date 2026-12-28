@@ -16,12 +16,14 @@ Atenção:
 """
 
 import os
+import re
 import argparse
 import logging
 import subprocess
 import shutil
 import json
 import time
+import unicodedata
 
 import pandas as pd
 import spotipy
@@ -29,20 +31,8 @@ from spotipy.oauth2 import SpotifyClientCredentials
 from yt_dlp import YoutubeDL
 
 # #region agent log
-DEBUG_LOG_PATH = r"c:\Users\augus\OneDrive\Área de Trabalho\dj\Spotfy Downloader\.cursor\debug.log"
 def _debug_log(location, message, data=None, hypothesis_id=None):
-    try:
-        with open(DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(json.dumps({
-                "timestamp": int(time.time() * 1000),
-                "location": location,
-                "message": message,
-                "data": data or {},
-                "sessionId": "debug-session",
-                "runId": "run1",
-                "hypothesisId": hypothesis_id
-            }, ensure_ascii=False) + "\n")
-    except: pass
+    return
 # #endregion
 
 # Tenta carregar variáveis de ambiente de um arquivo .env
@@ -78,6 +68,46 @@ if not SPOTIPY_CLIENT_ID or not SPOTIPY_CLIENT_SECRET:
     )
 
 DEFAULT_CSV_FILE = "lista_links.csv"
+
+def _norm_text(s):
+    s = "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", "", s.lower())
+
+def _norm_key(name, arts):
+    return _norm_text(f"{name} {arts}")
+
+def _fmt_duration(duration_ms):
+    s = round((duration_ms or 0) / 1000)
+    return f"{s // 60}-{s % 60:02d}"
+
+def _sanitize_filename(s):
+    # Remove caracteres proibidos no Windows e normaliza espaços
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', ' ', s)
+    s = re.sub(r'\s+', ' ', s).strip()
+    return s.rstrip('. ')
+
+def build_track_basename(track, playlist_name, reserve=0, ext_len=4):
+    """Nome do arquivo (sem extensão): 'Artista - Título [playlist] [duração] [álbum]'."""
+    artist = ", ".join(track.get('artists', []))
+    title = track.get('name', '') or ''
+    album = track.get('album', '') or ''
+    dur = _fmt_duration(track.get('duration_ms'))
+    name = _sanitize_filename(f"{artist} - {title} [{playlist_name}] [{dur}] [{album}]")
+    max_name = 250 - reserve - ext_len
+    if 0 < max_name < len(name):
+        name = name[:max_name].rstrip('. ')
+    return name
+
+def _load_skip_keys(path="skip_existentes.txt"):
+    keys = set()
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                keys.add(line.split("|", 1)[0])
+    return keys
 
 def _resolve_ffmpeg() -> str:
     """
@@ -159,7 +189,9 @@ def get_playlist_tracks(playlist_url):
                     continue
                 track_name = track.get('name')
                 artists = [artist.get('name') for artist in track.get('artists', [])]
-                tracks.append({'name': track_name, 'artists': artists})
+                album = (track.get('album') or {}).get('name', '')
+                duration_ms = track.get('duration_ms', 0)
+                tracks.append({'name': track_name, 'artists': artists, 'album': album, 'duration_ms': duration_ms})
             
             # Verifica se há mais páginas
             if results['next']:
@@ -228,10 +260,10 @@ def search_youtube(query):
         logging.error(f"Erro na busca do YouTube para '{query}': {e}")
         return None
 
-def download_audio(youtube_url, output_template):
+def download_audio(youtube_url, output_template, codec="mp3", quality="320"):
     """
     Utiliza yt-dlp para baixar o áudio do vídeo do YouTube.
-    O áudio é extraído e convertido para MP3 com a melhor qualidade disponível (320 kbps).
+    O áudio é extraído direto para o codec desejado (mp3 320 kbps ou wav), sem etapa intermediária.
     """
     # #region agent log
     _debug_log("spotify_downloader.py:128", "download_audio entrada", {"youtube_url": youtube_url, "output_template": output_template}, "C")
@@ -257,8 +289,8 @@ def download_audio(youtube_url, output_template):
         'outtmpl': output_template,
         'postprocessors': [{
             'key': 'FFmpegExtractAudio',
-            'preferredcodec': 'mp3',
-            'preferredquality': '320',
+            'preferredcodec': codec,
+            'preferredquality': quality,
         }],
         'quiet': False,
         'no_warnings': True,
@@ -345,6 +377,9 @@ def main():
     base_output_dir = "downloads"
     os.makedirs(base_output_dir, exist_ok=True)
     logging.info(f"Playlists encontradas: {len(playlists)}")
+
+    skip_keys = _load_skip_keys()
+    logging.info(f"Faixas já presentes na biblioteca (serão puladas): {len(skip_keys)}")
     
     for index, row in playlists.iterrows():
         playlist_nome = row["Nome"]
@@ -357,6 +392,7 @@ def main():
         safe_playlist_name = playlist_nome.replace(" ", "_").replace("/", "_")
         playlist_dir = os.path.join(base_output_dir, safe_playlist_name)
         os.makedirs(playlist_dir, exist_ok=True)
+        reserve = len(os.path.abspath(playlist_dir)) + 1
 
         tracks = get_playlist_tracks(playlist_link)
         if not tracks:
@@ -368,28 +404,36 @@ def main():
         for idx, track in enumerate(tracks, start=1):
             track_name = track['name']
             artist_names = ", ".join(track['artists'])
-            query = f"{track_name} {artist_names} DJ"
+            base_name = build_track_basename(track, playlist_nome, reserve=reserve)
+
+            # Retomada: pula se já existe QUALQUER áudio dessa faixa (wav, mp3, etc.),
+            # independente do formato pedido — não rebaixa nem converte o que já está lá.
+            existing_ext = next(
+                (e for e in (".wav", ".mp3", ".m4a", ".flac", ".opus")
+                 if os.path.exists(os.path.join(playlist_dir, base_name + e))),
+                None,
+            )
+            if existing_ext:
+                logging.info(f"[{idx}/{len(tracks)}] Já existe ({existing_ext}), pulando: {base_name}")
+                continue
+
+            # Pula faixas que já estão na biblioteca de DJ do usuário
+            if _norm_key(track_name, artist_names) in skip_keys:
+                logging.info(f"[{idx}/{len(tracks)}] Já na biblioteca, pulando: {base_name}")
+                continue
+
+            query = f"{track_name} {artist_names}"
             logging.info(f"[{idx}/{len(tracks)}] Buscando no YouTube: '{query}'")
-            
+
             video_url = search_youtube(query)
             if not video_url:
                 logging.error(f"Não foi possível encontrar um vídeo para: {query}")
                 continue
 
             logging.info(f"Vídeo encontrado: {video_url}")
-            safe_track_name = f"{track_name} - {artist_names}".replace(" ", "_").replace("/", "_")
-            output_template = os.path.join(playlist_dir, safe_track_name + ".%(ext)s")
+            output_template = os.path.join(playlist_dir, base_name + ".%(ext)s")
 
-            download_audio(video_url, output_template)
-
-            if args.format != "mp3":
-                input_file = os.path.join(playlist_dir, safe_track_name + ".mp3")
-                output_file = os.path.join(playlist_dir, safe_track_name + f".{args.format}")
-                if os.path.exists(input_file):
-                    logging.info(f"Convertendo {input_file} para {output_file}...")
-                    convert_audio(input_file, output_file)
-                else:
-                    logging.error(f"Arquivo intermediário não encontrado: {input_file}")
+            download_audio(video_url, output_template, codec=args.format)
 
         logging.info(f"Processo concluído para a playlist: {playlist_nome}")
 
