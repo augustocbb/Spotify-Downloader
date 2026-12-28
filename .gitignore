@@ -27,3 +27,5 @@ ENV/
 *.log
 
 
+# Token do Spotify (spotipy)
+.cache
