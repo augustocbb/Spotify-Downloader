@@ -29,3 +29,7 @@ ENV/
 
 # Token do Spotify (spotipy)
 .cache
+
+# Listas pessoais
+lista_selecionada.csv
+skip_existentes.txt
